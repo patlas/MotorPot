@@ -11,8 +11,9 @@
 #define RELAY_DELAY_MS 100U
 #define CALIBRATION_MAX_STEPS 10000000UL
 #define CALIBRATION_TIMEOUT_MS 90000UL
-#define STEP_PULSE_DELAY_US 80U // TO JEST TARGET SPEED ale się nie ustawia -> set pwm ramp TOOD PATLAS
-#define FINE_DELAY_US 15U
+#define HOME_STEP_INTERVAL_US 80U   /* Docelowy okres kroku powrotu do zera [us]; mniej = szybciej. */
+#define HOME_RAMP_DURATION_MS 200U  /* Czas rozpędzania przy powrocie do zera [ms]. */
+#define NORMAL_STEP_INTERVAL_US 300U /* Okres kroku pozostałych ruchów [us]; mniej = szybciej. */
 #define LOAD_SETTLE_DELAY_MS 100U
 #define SET_MOVING_SAMPLE_STEPS 1600UL /* Half a turn at 200 steps/rev, 16 microsteps. */
 #define SET_FINE_STEPS 10UL
@@ -236,7 +237,7 @@ static uint8_t start_calibration(uint8_t for_setv)
   clear_driver_diag();
   TMC2209_Enable();
   if (StepEngine_Start(CALIBRATION_MAX_STEPS, STEP_DIRECTION_RIGHT,
-                       STEP_PULSE_DELAY_US, 1U) != HAL_OK)
+                       HOME_STEP_INTERVAL_US, 1U, HOME_RAMP_DURATION_MS) != HAL_OK)
   {
     TMC2209_Disable();
     operation_setv = 0U;
@@ -257,7 +258,7 @@ static uint8_t start_voltage_adjustment(uint32_t target)
   fine_move_stalled = 0U;
   clear_driver_diag();
   TMC2209_Enable();
-  if (StepEngine_Start(distance, direction, FINE_DELAY_US, 1U) != HAL_OK)
+  if (StepEngine_Start(distance, direction, NORMAL_STEP_INTERVAL_US, 1U, 0U) != HAL_OK)
     return 0U;
   fine_move_pending = 1U;
   app_state = APP_SET_FINE;
@@ -272,7 +273,7 @@ static uint8_t start_continuous_move(void)
   next_moving_sample = SET_MOVING_SAMPLE_STEPS;
   clear_driver_diag();
   TMC2209_Enable();
-  if (StepEngine_Start(distance, STEP_DIRECTION_LEFT, FINE_DELAY_US, 1U) != HAL_OK)
+  if (StepEngine_Start(distance, STEP_DIRECTION_LEFT, NORMAL_STEP_INTERVAL_US, 1U, 0U) != HAL_OK)
     return 0U;
   fine_move_pending = 1U;
   app_state = APP_SET_CONTINUOUS;
@@ -401,6 +402,7 @@ void App_Process(void)
   uint8_t start_result;
 
   if (Terminal_GetCommand(command_line, sizeof(command_line))) handle_command(command_line);
+  StepEngine_Process();
 
   if (app_state == APP_IDLE)
   {

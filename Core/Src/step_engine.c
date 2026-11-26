@@ -2,15 +2,15 @@
 #include "tim.h"
 #include "tmc2209.h"
 
-// PATLAS rozważyć arr start na mniejszy?? czy zmieści się to w okreise skoku timera?
-#define RAMP_ARR_START       300U  // Początkowa niska prędkość (duży okres ARR = wolne impulsy)
-#define RAMP_ARR_STEP        10U    // O ile zmniejszamy ARR w jednym kroku (im większa wartość, tym ostrzejszy start)
-#define RAMP_INTERVAL_MS     50U      // Co ile milisekund następuje krok przyspieszenia
+#define RAMP_START_INTERVAL_US 300U /* Początkowy okres kroku rampy [us]; mniej = szybciej. */
 #define STALLGUARD_MASK_TIME_MS   500U  // Czas ignorowania DIAG w ms (w razie potrzeby zwiększ do 200-300ms)
 
 volatile uint8_t g_stall_detected = 0U;
 volatile uint8_t g_started = 0U;
-volatile uint32_t g_target_interval_us = 0U;
+static uint32_t ramp_start_time;
+static uint32_t ramp_duration;
+static uint32_t ramp_target_interval;
+static uint8_t ramp_active;
 
 // Zmienne globalne sterujące mechanizmem
 volatile uint8_t g_stallguard_active = 1; // 0 = ignoruj DIAG (silnik startuje), 1 = reaguj na DIAG (silnik jedzie stabilnie)
@@ -46,7 +46,8 @@ void StepEngine_SetStepTimeUs(uint32_t edge_interval_us)
 }
 
 HAL_StatusTypeDef StepEngine_Start(uint32_t steps, StepDirection direction,
-                                   uint32_t edge_interval_us, uint8_t stop_on_stall)
+                                   uint32_t edge_interval_us, uint8_t stop_on_stall,
+                                   uint32_t ramp_duration_ms)
 {
   if (step_busy || steps == 0U) return HAL_BUSY;
 
@@ -65,29 +66,23 @@ HAL_StatusTypeDef StepEngine_Start(uint32_t steps, StepDirection direction,
   step_done = 0U;
   step_busy = 1U;
 
-g_target_interval_us = edge_interval_us;
-  StepEngine_SetStepTimeUs(RAMP_ARR_START);
+  ramp_target_interval = clamp_interval(edge_interval_us);
+  ramp_duration = ramp_duration_ms;
+  ramp_active = (ramp_duration_ms > 0U && ramp_target_interval < RAMP_START_INTERVAL_US);
+  StepEngine_SetStepTimeUs(ramp_active ? RAMP_START_INTERVAL_US : ramp_target_interval);
 
   /* Stop timers */
   HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_3);
   HAL_TIM_Base_Stop(&htim2);
   __HAL_TIM_DISABLE_IT(&htim2, TIM_IT_CC1);
 
-  /* Configure TIM4 frequency: 84 MHz timer clock */
-  uint32_t total_ticks = step_interval_us * 84U;
-  if (total_ticks <= 65535U)
-  {
-    __HAL_TIM_SET_PRESCALER(&htim4, 0U);
-    __HAL_TIM_SET_AUTORELOAD(&htim4, (uint16_t)(total_ticks - 1U));
-    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, (uint16_t)(total_ticks / 2U));
-  }
-  else
-  {
-    /* Use prescaler 83 => 84MHz / 84 = 1 MHz (1 tick = 1 us) */
-    __HAL_TIM_SET_PRESCALER(&htim4, 83U);
-    __HAL_TIM_SET_AUTORELOAD(&htim4, (uint16_t)(step_interval_us - 1U));
-    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, (uint16_t)(step_interval_us / 2U));
-  }
+  /* TIM4 runs at 1 MHz: the period and pulse width are expressed in us. */
+  __HAL_TIM_SET_PRESCALER(&htim4, 83U);
+  __HAL_TIM_SET_AUTORELOAD(&htim4, step_interval_us - 1U);
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, step_interval_us / 2U);
+  __HAL_TIM_ENABLE_OCxPRELOAD(&htim4, TIM_CHANNEL_3);
+  /* Load the prescaler and preloaded values while the step counter is stopped. */
+  TIM4->EGR = TIM_EGR_UG;
 
   /* Reset timer counters */
   __HAL_TIM_SET_COUNTER(&htim4, 0U);
@@ -98,8 +93,8 @@ g_target_interval_us = edge_interval_us;
   __HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_CC1);
   __HAL_TIM_ENABLE_IT(&htim2, TIM_IT_CC1);
 
-    __HAL_TIM_ENABLE_OCxPRELOAD(&htim4, TIM_CHANNEL_3);
-    g_started = 1;
+  ramp_start_time = HAL_GetTick();
+  g_started = 1;
   /* Start slave counter first, then master pulse generator */
   HAL_TIM_Base_Start(&htim2);
   return HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3);
@@ -175,58 +170,30 @@ uint32_t StepEngine_GetProgressSteps(void)
 }
 StepStopReason StepEngine_GetStopReason(void) { return step_reason; }
 
-void PWM_DynamicRamp_Process(volatile uint8_t *p_trigger_flag)
+void StepEngine_Process(void)
 {
-    static uint32_t last_ramp_time = 0;
-    static uint32_t current_arr = RAMP_ARR_START;
-    static uint8_t ramp_in_progress = 0;
-    uint16_t ramp_arr_target = g_target_interval_us * 84;
+  uint32_t elapsed_ms;
+  uint32_t interval_us;
 
-    // 1. Sprawdzenie, czy inna funkcja właśnie zażądała uruchomienia nowej rampy
-    if (*p_trigger_flag == 1 && !ramp_in_progress)
-    {
-        current_arr = RAMP_ARR_START;
-        last_ramp_time = HAL_GetTick();
-        ramp_in_progress = 1;
+  if (!ramp_active || !step_busy) return;
 
-        // // Ustawienie wartości początkowej do rejestrów TIM
-        // __HAL_TIM_SET_AUTORELOAD(&htim4, current_arr);
-        // __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, current_arr / 2); // Wypełnienie 50%
-    }
+  elapsed_ms = HAL_GetTick() - ramp_start_time;
+  if (elapsed_ms >= ramp_duration)
+  {
+    interval_us = ramp_target_interval;
+    ramp_active = 0U;
+  }
+  else
+  {
+    interval_us = RAMP_START_INTERVAL_US -
+        (uint32_t)(((uint64_t)(RAMP_START_INTERVAL_US - ramp_target_interval) *
+                    elapsed_ms) / ramp_duration);
+  }
 
-    // 2. Jeśli proces przyspieszania trwa
-    if (ramp_in_progress)
-    {
-        uint32_t current_time = HAL_GetTick();
-
-        // Sprawdzamy, czy upłynął zadany czas (np. 2ms) od ostatniej modyfikacji
-        if ((current_time - last_ramp_time) >= RAMP_INTERVAL_MS)
-        {
-            last_ramp_time = current_time;
-
-            // Zmniejszanie ARR w STM32 oznacza zwiększanie częstotliwości (silnik przyspiesza)
-            if (current_arr > ramp_arr_target)
-            {
-                if (current_arr > (ramp_arr_target + RAMP_ARR_STEP)) {
-                    current_arr -= RAMP_ARR_STEP;
-                } else {
-                    current_arr = ramp_arr_target;
-                }
-
-                // Bezpieczny wpis do rejestrów w locie (wymaga włączonego Preload)
-                __HAL_TIM_SET_AUTORELOAD(&htim4, current_arr);
-                __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, current_arr / 2);
-                TIM4->EGR |= TIM_EGR_UG;
-
-            }
-            else
-            {
-                // Osiągnięto prędkość docelową: wygaszamy flagę sterującą oraz flagę wewnętrzną
-                ramp_in_progress = 0;
-                // *p_trigger_flag = 0; 
-            }
-        }
-    }
+  /* Preload transfers both values at the next natural update, without
+     generating a spurious TIM4 trigger for the TIM2 step counter. */
+  __HAL_TIM_SET_AUTORELOAD(&htim4, interval_us - 1U);
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, interval_us / 2U);
 }
 
 void StallGuard_Masking_Process(void)

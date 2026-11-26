@@ -22,7 +22,8 @@ extern volatile uint8_t g_stall_detected;
 
 void StepEngine_Init(void);
 HAL_StatusTypeDef StepEngine_Start(uint32_t steps, StepDirection direction,
-                                   uint32_t edge_interval_us, uint8_t stop_on_stall);
+                                   uint32_t edge_interval_us, uint8_t stop_on_stall,
+                                   uint32_t ramp_duration_ms);
 void StepEngine_Stop(void);
 void StepEngine_AbortFromISR(void);
 void StepEngine_TIM2_IRQHandler(void);
@@ -33,7 +34,7 @@ uint32_t StepEngine_GetProgressSteps(void);
 StepStopReason StepEngine_GetStopReason(void);
 void StepEngine_SetStepTimeUs(uint32_t edge_interval_us);
 void StallGuard_Masking_Process(void);
-void PWM_DynamicRamp_Process(volatile uint8_t *p_trigger_flag);
+void StepEngine_Process(void);
 
 
 #endif
