@@ -70,6 +70,15 @@ void Terminal_Send(const char *text)
   (void)CDC_Transmit_FS((uint8_t *)text, length);
 }
 
+uint8_t Terminal_TrySend(const char *text)
+{
+  size_t length;
+  if (text == NULL) return 0U;
+  length = strlen(text);
+  if (length > APP_TX_DATA_SIZE) return 0U;
+  return CDC_Transmit_FS((uint8_t *)text, (uint16_t)length) == 0U;
+}
+
 void Terminal_Sendf(const char *format, ...)
 {
   va_list args;

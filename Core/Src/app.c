@@ -5,6 +5,7 @@
 #include "terminal.h"
 #include "tmc2209.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -71,6 +72,61 @@ static uint32_t tmc_start_tick, tmc_next_tick, tmc_diag_elapsed, tmc_stop_reason
 static uint32_t tmc_status[7], tmc_status_ok;
 static uint32_t tmc_before[7], tmc_before_ok;
 static const uint8_t tmc_status_regs[7] = {0x01, 0x6f, 0x06, 0x00, 0x6c, 0x70, 0x71};
+
+/* Two buffers keep a USB transfer intact while preparing the next line. */
+static char tmc_report_buffer[2][192];
+static uint8_t tmc_report_active, tmc_report_pending, tmc_report_buffer_index;
+static uint8_t tmc_report_line;
+
+static void tmc_report_process(void)
+{
+  char *line = tmc_report_buffer[tmc_report_buffer_index];
+  uint32_t sg, cool, pwm, current, microsteps, before, after, writes;
+  uint8_t valid;
+  if (!tmc_report_active) return;
+  if (!tmc_report_pending)
+  {
+    if (tmc_report_line == 0U)
+    {
+      TMC2209_DiagnosticSettings(&sg, &cool, &pwm, &current, &microsteps);
+      snprintf(line, 192, "TMC REPORT\r\nSGTHRS=%lu TCOOLTHRS=%lu TPWMTHRS=%lu run_pct=%lu microsteps=%lu\r\n",
+          (unsigned long)sg, (unsigned long)cool, (unsigned long)pwm,
+          (unsigned long)current, (unsigned long)microsteps);
+    }
+    else if (tmc_report_line == 1U)
+    {
+      TMC2209_DiagnosticConfig(&before, &after, &writes, &valid);
+      snprintf(line, 192, "samples=%u done=%u reason=%lu diag_ms=%lu IFCNT=%lu,%lu writes=%lu valid=%u\r\n",
+          tmc_sample_count, tmc_finished, (unsigned long)tmc_stop_reason,
+          (unsigned long)tmc_diag_elapsed, (unsigned long)before, (unsigned long)after,
+          (unsigned long)writes, valid);
+    }
+    else if (tmc_report_line < 9U)
+    {
+      uint8_t n = tmc_report_line - 2U;
+      snprintf(line, 192, "reg=%02X pre=%08lX pre_ok=%u post=%08lX post_ok=%u\r\n",
+          tmc_status_regs[n], (unsigned long)tmc_before[n],
+          (unsigned)((tmc_before_ok >> n) & 1U), (unsigned long)tmc_status[n],
+          (unsigned)((tmc_status_ok >> n) & 1U));
+    }
+    else if ((uint32_t)(tmc_report_line - 9U) < tmc_sample_count)
+    {
+      uint8_t n = tmc_report_line - 9U;
+      snprintf(line, 192, "n=%u ms=%lu SG=%lu TSTEP=%lu ok=%lu\r\n", n,
+          (unsigned long)tmc_samples[n].ms, (unsigned long)tmc_samples[n].sg,
+          (unsigned long)tmc_samples[n].tstep, (unsigned long)tmc_samples[n].ok);
+    }
+    else snprintf(line, 192, "TMC REPORT END\r\n");
+    tmc_report_pending = 1U;
+  }
+  if (Terminal_TrySend(line))
+  {
+    tmc_report_pending = 0U;
+    tmc_report_buffer_index ^= 1U;
+    if (tmc_report_line >= 9U + tmc_sample_count) tmc_report_active = 0U;
+    else ++tmc_report_line;
+  }
+}
 
 static void tmc_snapshot(void)
 {
@@ -336,6 +392,7 @@ static void handle_command(char *line)
   char *command = strtok(line, " ");
   char *argument;
   if (command == NULL) return;
+  if (tmc_report_active) return;
   if (app_state != APP_IDLE && strcmp(command, "STOP") != 0)
   {
     Terminal_Send("BUSY\r\n");
@@ -367,8 +424,13 @@ static void handle_command(char *line)
   else if (strcmp(command, "TMCDBG") == 0)
   {
     argument = strtok(NULL, " ");
-    if (argument == NULL) { Terminal_Send("TMCDBG 0|1|INFO|CFG|PRE n|REG n|SAMPLE n\r\n"); return; }
-    if (strcmp(argument, "0") == 0 || strcmp(argument, "1") == 0)
+    if (argument == NULL) { Terminal_Send("TMCDBG 0|1|ALL|INFO|CFG|PRE n|REG n|SAMPLE n\r\n"); return; }
+    if (strcmp(argument, "ALL") == 0)
+    {
+      if (!tmc_finished) Terminal_Send("ERROR: NO DIAGNOSTIC RESULT\r\n");
+      else { tmc_report_line = 0U; tmc_report_pending = 0U; tmc_report_active = 1U; }
+    }
+    else if (strcmp(argument, "0") == 0 || strcmp(argument, "1") == 0)
     {
       tmc_diag_enabled = (uint8_t)(argument[0] == '1');
       Terminal_Sendf("TMCDBG=%u\r\n", tmc_diag_enabled);
@@ -501,6 +563,7 @@ void App_Process(void)
 
   if (app_state == APP_IDLE)
   {
+    if (tmc_report_active) { tmc_report_process(); return; }
     if (debug_mode && elapsed(dbg_timeout))
     {
       Terminal_Sendf("ADC:%u\r\n", g_adc_mv);
