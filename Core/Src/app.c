@@ -12,8 +12,9 @@
 #define RELAY_DELAY_MS 100U
 #define CALIBRATION_MAX_STEPS 10000000UL
 #define CALIBRATION_TIMEOUT_MS 90000UL
-#define HOME_STEP_INTERVAL_US 80U   /* Docelowy okres kroku powrotu do zera [us]; mniej = szybciej. */
-#define HOME_RAMP_DURATION_MS 200U  /* Czas rozpędzania przy powrocie do zera [ms]. */
+#define HOME_STEP_INTERVAL_US 220U   /* Docelowy okres kroku powrotu do zera [us]; mniej = szybciej. */
+#define HOME_RAMP_DURATION_MS 500U  /* Czas rozpędzania przy powrocie do zera [ms]. */
+#define STEALTHCHOP_TUNE_WAIT_MS 250U /* Postój przy prądzie roboczym dla autotuningu AT#1 [ms]. */
 #define NORMAL_STEP_INTERVAL_US 300U /* Okres kroku pozostałych ruchów [us]; mniej = szybciej. */
 #define LOAD_SETTLE_DELAY_MS 100U
 #define SET_MOVING_SAMPLE_STEPS 1600UL /* Half a turn at 200 steps/rev, 16 microsteps. */
@@ -26,6 +27,7 @@
 typedef enum
 {
   APP_IDLE = 0,
+  APP_CAL_TUNE_WAIT,
   APP_CAL_HOME,
   APP_SET_PREPARE,
   APP_SET_LOAD_SETTLE,
@@ -69,9 +71,9 @@ struct TmcSample { uint32_t ms, sg, tstep, ok; };
 static struct TmcSample tmc_samples[TMC_DIAG_SAMPLES];
 static uint8_t tmc_diag_enabled, tmc_sample_count, tmc_finished;
 static uint32_t tmc_start_tick, tmc_next_tick, tmc_diag_elapsed, tmc_stop_reason;
-static uint32_t tmc_status[7], tmc_status_ok;
-static uint32_t tmc_before[7], tmc_before_ok;
-static const uint8_t tmc_status_regs[7] = {0x01, 0x6f, 0x06, 0x00, 0x6c, 0x70, 0x71};
+static uint32_t tmc_status[8], tmc_status_ok;
+static uint32_t tmc_before[8], tmc_before_ok;
+static const uint8_t tmc_status_regs[8] = {0x01, 0x6f, 0x06, 0x00, 0x6c, 0x70, 0x71, 0x72};
 
 /* Two buffers keep a USB transfer intact while preparing the next line. */
 static char tmc_report_buffer[2][192];
@@ -101,7 +103,7 @@ static void tmc_report_process(void)
           (unsigned long)tmc_diag_elapsed, (unsigned long)before, (unsigned long)after,
           (unsigned long)writes, valid);
     }
-    else if (tmc_report_line < 9U)
+    else if (tmc_report_line < 10U)
     {
       uint8_t n = tmc_report_line - 2U;
       snprintf(line, 192, "reg=%02X pre=%08lX pre_ok=%u post=%08lX post_ok=%u\r\n",
@@ -109,9 +111,9 @@ static void tmc_report_process(void)
           (unsigned)((tmc_before_ok >> n) & 1U), (unsigned long)tmc_status[n],
           (unsigned)((tmc_status_ok >> n) & 1U));
     }
-    else if ((uint32_t)(tmc_report_line - 9U) < tmc_sample_count)
+    else if ((uint32_t)(tmc_report_line - 10U) < tmc_sample_count)
     {
-      uint8_t n = tmc_report_line - 9U;
+      uint8_t n = tmc_report_line - 10U;
       snprintf(line, 192, "n=%u ms=%lu SG=%lu TSTEP=%lu ok=%lu\r\n", n,
           (unsigned long)tmc_samples[n].ms, (unsigned long)tmc_samples[n].sg,
           (unsigned long)tmc_samples[n].tstep, (unsigned long)tmc_samples[n].ok);
@@ -123,7 +125,7 @@ static void tmc_report_process(void)
   {
     tmc_report_pending = 0U;
     tmc_report_buffer_index ^= 1U;
-    if (tmc_report_line >= 9U + tmc_sample_count) tmc_report_active = 0U;
+    if (tmc_report_line >= 10U + tmc_sample_count) tmc_report_active = 0U;
     else ++tmc_report_line;
   }
 }
@@ -132,7 +134,7 @@ static void tmc_snapshot(void)
 {
   uint8_t i;
   tmc_status_ok = 0U;
-  for (i = 0; i < 7U; ++i)
+  for (i = 0; i < 8U; ++i)
     if (TMC2209_DiagnosticRead(tmc_status_regs[i], &tmc_status[i]))
       tmc_status_ok |= 1UL << i;
   tmc_finished = 1U;
@@ -268,6 +270,11 @@ static void clear_driver_diag(void)
 
 static void stop_operation(uint8_t send_reply)
 {
+  if (app_state == APP_CAL_TUNE_WAIT)
+  {
+    calibrated = 0U;
+    TMC2209_SetTuningHoldCurrent(0U);
+  }
   if (app_state == APP_CAL_HOME)
   {
     calibrated = 0U;
@@ -301,6 +308,7 @@ static void stop_operation(uint8_t send_reply)
 
 static void fail_operation(void)
 {
+  if (app_state == APP_CAL_TUNE_WAIT) TMC2209_SetTuningHoldCurrent(0U);
   StepEngine_Stop();
   TMC2209_Disable();
   output_switch(0U);
@@ -324,7 +332,7 @@ static uint8_t start_calibration(uint8_t for_setv)
   {
     uint8_t i;
     tmc_before_ok = 0U;
-    for (i = 0U; i < 7U; ++i)
+    for (i = 0U; i < 8U; ++i)
       if (TMC2209_DiagnosticRead(tmc_status_regs[i], &tmc_before[i])) tmc_before_ok |= 1UL << i;
   }
   operation_setv = for_setv;
@@ -340,17 +348,12 @@ static uint8_t start_calibration(uint8_t for_setv)
   adc_sampling = 0U;
   operation_deadline = HAL_GetTick() + CALIBRATION_TIMEOUT_MS; // PATLAS
   clear_driver_diag();
+  /* Keep IHOLD equal to IRUN during AT#1 even if standstill reduction starts. */
+  TMC2209_SetTuningHoldCurrent(1U);
   TMC2209_Enable();
   tmc_sample_count = 0U; tmc_finished = 0U;
-  tmc_start_tick = HAL_GetTick(); tmc_next_tick = tmc_start_tick;
-  if (StepEngine_Start(CALIBRATION_MAX_STEPS, STEP_DIRECTION_RIGHT,
-                       HOME_STEP_INTERVAL_US, 1U, HOME_RAMP_DURATION_MS) != HAL_OK)
-  {
-    TMC2209_Disable();
-    operation_setv = 0U;
-    return 0U;
-  }
-  app_state = APP_CAL_HOME;
+  settle_deadline = HAL_GetTick() + STEALTHCHOP_TUNE_WAIT_MS;
+  app_state = APP_CAL_TUNE_WAIT;
   return 1U;
 }
 
@@ -458,7 +461,7 @@ static void handle_command(char *line)
       uint8_t pre = (uint8_t)(argument[0] == 'P');
       char *number = strtok(NULL, " ");
       long n = number ? strtol(number, NULL, 10) : -1;
-      if (reg && n >= 0 && n < 7 && tmc_finished)
+      if (reg && n >= 0 && n < 8 && tmc_finished)
         Terminal_Sendf("reg=%02X value=%08lX ok=%u\r\n", tmc_status_regs[n],
             (unsigned long)(pre ? tmc_before[n] : tmc_status[n]),
             (unsigned)(((pre ? tmc_before_ok : tmc_status_ok) >> n) & 1U));
@@ -576,6 +579,20 @@ void App_Process(void)
   {
     fail_operation();
     return;
+  }
+
+  if (app_state == APP_CAL_TUNE_WAIT && elapsed(settle_deadline))
+  {
+    /* Restore the normal hold current just before starting the homing move. */
+    TMC2209_SetTuningHoldCurrent(0U);
+    tmc_start_tick = HAL_GetTick(); tmc_next_tick = tmc_start_tick;
+    if (StepEngine_Start(CALIBRATION_MAX_STEPS, STEP_DIRECTION_RIGHT,
+                         HOME_STEP_INTERVAL_US, 1U, HOME_RAMP_DURATION_MS) != HAL_OK)
+    {
+      fail_operation();
+      return;
+    }
+    app_state = APP_CAL_HOME;
   }
 
   if (app_state == APP_CAL_HOME && tmc_diag_enabled && !StepEngine_IsDone()) tmc_sample();

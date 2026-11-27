@@ -3,7 +3,7 @@
 #include "stm32f4xx_hal_def.h"
 // --- Parametry silnika ---
 #define HOLD_CURRENT_PERCENT    10       // prąd spoczynkowy (%)
-#define STALL_GUARD_THRESHOLD   100      //15 próg SGTHRS (0-255); wyżej =czulej
+#define STALL_GUARD_THRESHOLD   50      //15 próg SGTHRS (0-255); wyżej =czulej
 #define TCOOLTHRS_VALUE         0xFFFFE  //0xFFFFF// musi być wysokie, być StallGuard aktywny
 // #define TCOOLTHRS_VALUE         0x20  //0xFFFFF// musi być wysokie, być StallGuard aktywny
 
@@ -30,6 +30,8 @@ HAL_StatusTypeDef TMC2209_Init(void)
     stepper_driver_.setStallGuardThreshold(STALL_GUARD_THRESHOLD);
     stepper_driver_.setCoolStepDurationThreshold(TCOOLTHRS_VALUE);
     stepper_driver_.enableStealthChop();
+    stepper_driver_.enableAutomaticCurrentScaling();
+    stepper_driver_.enableAutomaticGradientAdaptation();
     // stepper_driver_.disableStealthChop();
     stepper_driver_.setMicrostepsPerStep(16); //256
     stepper_driver_.moveUsingStepDirInterface(); 
@@ -48,6 +50,11 @@ HAL_StatusTypeDef TMC2209_Init(void)
 }
 
 uint8_t TMC2209_IsReady(void) { return stepper_driver_.isReady_;}
+
+void TMC2209_SetTuningHoldCurrent(uint8_t tuning)
+{
+    stepper_driver_.setHoldCurrent(tuning ? RUN_CURRENT_PERCENT : HOLD_CURRENT_PERCENT);
+}
 
 void TMC2209_Enable(void)
 {
