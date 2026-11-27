@@ -732,6 +732,7 @@ void TMC2209::sendDatagramBidirectional(Datagram & datagram,
 void TMC2209::write(uint8_t register_address,
   uint32_t data)
 {
+  diagnostic_write_count++;
   WriteReadReplyDatagram write_datagram;
   write_datagram.bytes = 0;
   write_datagram.sync = SYNC;
@@ -742,6 +743,35 @@ void TMC2209::write(uint8_t register_address,
   write_datagram.crc = calculateCrc(write_datagram, WRITE_READ_REPLY_DATAGRAM_SIZE);
 
   sendDatagramUnidirectional(write_datagram, WRITE_READ_REPLY_DATAGRAM_SIZE);
+}
+
+bool TMC2209::readDiagnostic(uint8_t address, uint32_t *value)
+{
+  ReadRequestDatagram request = {};
+  WriteReadReplyDatagram reply = {};
+  uint8_t data[8];
+  request.sync = SYNC;
+  request.serial_address = serial_address_;
+  request.register_address = address;
+  request.rw = RW_READ;
+  request.crc = calculateCrc(request, READ_REQUEST_DATAGRAM_SIZE);
+  for (uint8_t i = 0; i < READ_REQUEST_DATAGRAM_SIZE; ++i)
+    data[i] = (request.bytes >> (i * 8)) & 0xff;
+  if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_ORE)) __HAL_UART_CLEAR_OREFLAG(&huart1);
+  __HAL_UART_FLUSH_DRREGISTER(&huart1);
+  if (HAL_UART_Transmit(&huart1, data, READ_REQUEST_DATAGRAM_SIZE, 3U) != HAL_OK)
+    return false;
+  __HAL_UART_FLUSH_DRREGISTER(&huart1);
+  if (HAL_UART_Receive(&huart1, data, WRITE_READ_REPLY_DATAGRAM_SIZE, 3U) != HAL_OK)
+    return false;
+  for (uint8_t i = 0; i < WRITE_READ_REPLY_DATAGRAM_SIZE; ++i)
+    reply.bytes |= (uint64_t)data[i] << (i * 8);
+  if (reply.sync != SYNC || reply.serial_address != READ_REPLY_SERIAL_ADDRESS ||
+      reply.register_address != address || reply.rw != RW_READ ||
+      calculateCrc(reply, WRITE_READ_REPLY_DATAGRAM_SIZE) != reply.crc)
+    return false;
+  *value = reverseData(reply.data);
+  return true;
 }
 
 uint32_t TMC2209::read(uint8_t register_address)

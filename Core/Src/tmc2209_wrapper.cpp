@@ -12,6 +12,8 @@
 #define RUN_CURRENT_PERCENT      90
 
 TMC2209 stepper_driver_;
+static uint32_t diag_before, diag_after, diag_writes;
+static uint8_t diag_valid;
 
 HAL_StatusTypeDef TMC2209_Init(void)
 {
@@ -21,6 +23,8 @@ HAL_StatusTypeDef TMC2209_Init(void)
         stepper_driver_.isReady_ = 0;
         return HAL_ERROR;
     }
+    diag_valid = stepper_driver_.readDiagnostic(0x02, &diag_before);
+    uint32_t write_start = stepper_driver_.diagnostic_write_count;
     stepper_driver_.setRunCurrent(RUN_CURRENT_PERCENT);
     stepper_driver_.setHoldCurrent(HOLD_CURRENT_PERCENT);
     stepper_driver_.setStallGuardThreshold(STALL_GUARD_THRESHOLD);
@@ -37,6 +41,8 @@ HAL_StatusTypeDef TMC2209_Init(void)
     stepper_driver_.clearDriveError();
     // stepper_driver_.disable();
 
+    diag_writes = stepper_driver_.diagnostic_write_count - write_start;
+    diag_valid &= stepper_driver_.readDiagnostic(0x02, &diag_after);
     stepper_driver_.isReady_ = 1;
     return HAL_OK;
 }
@@ -63,4 +69,19 @@ void TMC2209_SetDirectionInverted(uint8_t inverted)
     {
         stepper_driver_.disableInverseMotorDirection();
     }
+}
+
+uint8_t TMC2209_DiagnosticRead(uint8_t address, uint32_t *value)
+{
+    return stepper_driver_.readDiagnostic(address, value) ? 1U : 0U;
+}
+void TMC2209_DiagnosticConfig(uint32_t *before, uint32_t *after, uint32_t *writes, uint8_t *valid)
+{
+    *before = diag_before; *after = diag_after; *writes = diag_writes; *valid = diag_valid;
+}
+
+void TMC2209_DiagnosticSettings(uint32_t *sg, uint32_t *cool, uint32_t *pwm, uint32_t *current, uint32_t *microsteps)
+{
+    *sg = STALL_GUARD_THRESHOLD; *cool = TCOOLTHRS_VALUE; *pwm = 0U;
+    *current = RUN_CURRENT_PERCENT; *microsteps = 16U;
 }

@@ -19,6 +19,7 @@ typedef enum
 } StepStopReason;
 
 extern volatile uint8_t g_stall_detected;
+extern volatile uint32_t g_diag_tick;
 
 void StepEngine_Init(void);
 HAL_StatusTypeDef StepEngine_Start(uint32_t steps, StepDirection direction,

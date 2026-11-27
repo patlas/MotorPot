@@ -6,6 +6,7 @@
 #define STALLGUARD_MASK_TIME_MS   500U  // Czas ignorowania DIAG w ms (w razie potrzeby zwiększ do 200-300ms)
 
 volatile uint8_t g_stall_detected = 0U;
+volatile uint32_t g_diag_tick = 0U;
 volatile uint8_t g_started = 0U;
 static uint32_t ramp_start_time;
 static uint32_t ramp_duration;

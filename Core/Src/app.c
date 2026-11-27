@@ -61,6 +61,39 @@ static uint32_t adc_sample_sum;
 static uint32_t adc_sample_deadline;
 static char command_line[TERMINAL_COMMAND_SIZE];
 
+/* Diagnostic samples are retrieved individually to avoid dropped USB packets. */
+#define TMC_DIAG_SAMPLES 32U
+#define TMC_DIAG_INTERVAL_MS 20U
+struct TmcSample { uint32_t ms, sg, tstep, ok; };
+static struct TmcSample tmc_samples[TMC_DIAG_SAMPLES];
+static uint8_t tmc_diag_enabled, tmc_sample_count, tmc_finished;
+static uint32_t tmc_start_tick, tmc_next_tick, tmc_diag_elapsed, tmc_stop_reason;
+static uint32_t tmc_status[7], tmc_status_ok;
+static uint32_t tmc_before[7], tmc_before_ok;
+static const uint8_t tmc_status_regs[7] = {0x01, 0x6f, 0x06, 0x00, 0x6c, 0x70, 0x71};
+
+static void tmc_snapshot(void)
+{
+  uint8_t i;
+  tmc_status_ok = 0U;
+  for (i = 0; i < 7U; ++i)
+    if (TMC2209_DiagnosticRead(tmc_status_regs[i], &tmc_status[i]))
+      tmc_status_ok |= 1UL << i;
+  tmc_finished = 1U;
+}
+
+static void tmc_sample(void)
+{
+  struct TmcSample *sample;
+  if (!tmc_diag_enabled || tmc_sample_count >= TMC_DIAG_SAMPLES ||
+      (int32_t)(HAL_GetTick() - tmc_next_tick) < 0 || StepEngine_IsDone()) return;
+  sample = &tmc_samples[tmc_sample_count++];
+  sample->ms = HAL_GetTick() - tmc_start_tick;
+  sample->ok = TMC2209_DiagnosticRead(0x41, &sample->sg) ? 1U : 0U;
+  if (!StepEngine_IsDone() && TMC2209_DiagnosticRead(0x12, &sample->tstep)) sample->ok |= 2U;
+  tmc_next_tick = HAL_GetTick() + TMC_DIAG_INTERVAL_MS;
+}
+
 static uint8_t elapsed(uint32_t deadline)
 {
   return ((int32_t)(HAL_GetTick() - deadline) >= 0) ? 1U : 0U;
@@ -180,7 +213,16 @@ static void clear_driver_diag(void)
 static void stop_operation(uint8_t send_reply)
 {
   if (app_state == APP_CAL_HOME)
+  {
     calibrated = 0U;
+    if (tmc_diag_enabled)
+    {
+      StepEngine_Stop();
+      tmc_stop_reason = (uint32_t)StepEngine_GetStopReason();
+      tmc_diag_elapsed = g_stall_detected ? g_diag_tick - tmc_start_tick : 0U;
+      tmc_snapshot();
+    }
+  }
 
   if (fine_move_pending)
   {
@@ -222,6 +264,13 @@ static uint8_t start_calibration(uint8_t for_setv)
   adc_switch(0U);
   if (!TMC2209_IsReady() && TMC2209_Init() != HAL_OK) return 0U;
 
+  if (tmc_diag_enabled)
+  {
+    uint8_t i;
+    tmc_before_ok = 0U;
+    for (i = 0U; i < 7U; ++i)
+      if (TMC2209_DiagnosticRead(tmc_status_regs[i], &tmc_before[i])) tmc_before_ok |= 1UL << i;
+  }
   operation_setv = for_setv;
   calibrated = 0U;
   left_limit_known = 0U;
@@ -236,6 +285,8 @@ static uint8_t start_calibration(uint8_t for_setv)
   operation_deadline = HAL_GetTick() + CALIBRATION_TIMEOUT_MS; // PATLAS
   clear_driver_diag();
   TMC2209_Enable();
+  tmc_sample_count = 0U; tmc_finished = 0U;
+  tmc_start_tick = HAL_GetTick(); tmc_next_tick = tmc_start_tick;
   if (StepEngine_Start(CALIBRATION_MAX_STEPS, STEP_DIRECTION_RIGHT,
                        HOME_STEP_INTERVAL_US, 1U, HOME_RAMP_DURATION_MS) != HAL_OK)
   {
@@ -312,6 +363,50 @@ static void handle_command(char *line)
     if (argument == NULL) { Terminal_Send("ERROR\r\n"); return; }
     requested_voltage = strtol(argument, NULL, 10);
     if (!start_calibration(1U)) Terminal_Send("ERROR\r\n");
+  }
+  else if (strcmp(command, "TMCDBG") == 0)
+  {
+    argument = strtok(NULL, " ");
+    if (argument == NULL) { Terminal_Send("TMCDBG 0|1|INFO|CFG|PRE n|REG n|SAMPLE n\r\n"); return; }
+    if (strcmp(argument, "0") == 0 || strcmp(argument, "1") == 0)
+    {
+      tmc_diag_enabled = (uint8_t)(argument[0] == '1');
+      Terminal_Sendf("TMCDBG=%u\r\n", tmc_diag_enabled);
+    }
+    else if (strcmp(argument, "CFG") == 0)
+    {
+      uint32_t sg, cool, pwm, current, microsteps;
+      TMC2209_DiagnosticSettings(&sg, &cool, &pwm, &current, &microsteps);
+      Terminal_Sendf("SGTHRS=%lu TCOOLTHRS=%lu TPWMTHRS=%lu run_pct=%lu microsteps=%lu\r\n",
+          (unsigned long)sg, (unsigned long)cool, (unsigned long)pwm,
+          (unsigned long)current, (unsigned long)microsteps);
+    }
+    else if (strcmp(argument, "INFO") == 0)
+    {
+      uint32_t before, after, writes; uint8_t valid;
+      TMC2209_DiagnosticConfig(&before, &after, &writes, &valid);
+      Terminal_Sendf("samples=%u done=%u reason=%lu diag_ms=%lu IFCNT=%lu,%lu writes=%lu valid=%u\r\n",
+          tmc_sample_count, tmc_finished, (unsigned long)tmc_stop_reason,
+          (unsigned long)tmc_diag_elapsed, (unsigned long)before, (unsigned long)after,
+          (unsigned long)writes, valid);
+    }
+    else if (strcmp(argument, "REG") == 0 || strcmp(argument, "PRE") == 0 || strcmp(argument, "SAMPLE") == 0)
+    {
+      uint8_t reg = (uint8_t)(argument[0] != 'S');
+      uint8_t pre = (uint8_t)(argument[0] == 'P');
+      char *number = strtok(NULL, " ");
+      long n = number ? strtol(number, NULL, 10) : -1;
+      if (reg && n >= 0 && n < 7 && tmc_finished)
+        Terminal_Sendf("reg=%02X value=%08lX ok=%u\r\n", tmc_status_regs[n],
+            (unsigned long)(pre ? tmc_before[n] : tmc_status[n]),
+            (unsigned)(((pre ? tmc_before_ok : tmc_status_ok) >> n) & 1U));
+      else if (!reg && n >= 0 && n < tmc_sample_count)
+        Terminal_Sendf("n=%ld ms=%lu SG=%lu TSTEP=%lu ok=%lu\r\n", n,
+            (unsigned long)tmc_samples[n].ms, (unsigned long)tmc_samples[n].sg,
+            (unsigned long)tmc_samples[n].tstep, (unsigned long)tmc_samples[n].ok);
+      else Terminal_Send("ERROR\r\n");
+    }
+    else Terminal_Send("ERROR\r\n");
   }
   else if (strcmp(command, "GETV") == 0)
   {
@@ -420,8 +515,16 @@ void App_Process(void)
     return;
   }
 
+  if (app_state == APP_CAL_HOME && tmc_diag_enabled && !StepEngine_IsDone()) tmc_sample();
+
   if (app_state == APP_CAL_HOME && StepEngine_IsDone())
   {
+    if (tmc_diag_enabled)
+    {
+      tmc_stop_reason = (uint32_t)StepEngine_GetStopReason();
+      tmc_diag_elapsed = g_stall_detected ? g_diag_tick - tmc_start_tick : 0U;
+      tmc_snapshot();
+    }
     if (StepEngine_GetStopReason() != STEP_STOP_STALL)
     {
       fail_operation();

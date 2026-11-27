@@ -592,6 +592,8 @@ private:
 
   public:
     uint32_t read(uint8_t register_address);
+    bool readDiagnostic(uint8_t register_address, uint32_t *value);
+    uint32_t diagnostic_write_count = 0;
       uint8_t isReady_;
 
 

@@ -231,6 +231,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
   if (GPIO_Pin == DIAG_Pin)
   {
+    g_diag_tick = HAL_GetTick();
     g_stall_detected = 1U;
     StepEngine_AbortFromISR();
   }
