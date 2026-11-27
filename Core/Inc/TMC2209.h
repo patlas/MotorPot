@@ -593,6 +593,7 @@ private:
   public:
     uint32_t read(uint8_t register_address);
     bool readDiagnostic(uint8_t register_address, uint32_t *value);
+    bool motionConfigMatches(uint32_t gconf, uint32_t chopconf, uint32_t pwmconf) const;
     uint32_t diagnostic_write_count = 0;
       uint8_t isReady_;
 

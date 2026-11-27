@@ -10,6 +10,7 @@
 // --- Parametry Sprzętowe Sterownika TMC2209 ---
 #define MYDRIVER_SERIAL_BAUD     115200
 #define RUN_CURRENT_PERCENT      90
+#define STEALTHCHOP_AUTOTUNE      0U    // 0: nastawy ręczne, 1: autotuning do prób
 
 TMC2209 stepper_driver_;
 static uint32_t diag_before, diag_after, diag_writes;
@@ -17,6 +18,8 @@ static uint8_t diag_valid;
 
 HAL_StatusTypeDef TMC2209_Init(void)
 {
+    TMC2209_InvalidateConfig();
+    diag_valid = 0U;
     stepper_driver_.setup(MYDRIVER_SERIAL_BAUD, TMC2209::SERIAL_ADDRESS_0);
     if (!stepper_driver_.isSetupAndCommunicating())
     {
@@ -30,8 +33,11 @@ HAL_StatusTypeDef TMC2209_Init(void)
     stepper_driver_.setStallGuardThreshold(STALL_GUARD_THRESHOLD);
     stepper_driver_.setCoolStepDurationThreshold(TCOOLTHRS_VALUE);
     stepper_driver_.enableStealthChop();
-    stepper_driver_.enableAutomaticCurrentScaling();
-    stepper_driver_.enableAutomaticGradientAdaptation();
+    if (TMC2209_UsesAutoTune())
+    {
+        stepper_driver_.enableAutomaticCurrentScaling();
+        stepper_driver_.enableAutomaticGradientAdaptation();
+    }
     // stepper_driver_.disableStealthChop();
     stepper_driver_.setMicrostepsPerStep(16); //256
     stepper_driver_.moveUsingStepDirInterface(); 
@@ -41,15 +47,35 @@ HAL_StatusTypeDef TMC2209_Init(void)
     stepper_driver_.setStealthChopDurationThreshold(0);
     stepper_driver_.setStandstillMode(TMC2209::FREEWHEELING);
     stepper_driver_.clearDriveError();
-    // stepper_driver_.disable();
+    stepper_driver_.clearReset();
 
     diag_writes = stepper_driver_.diagnostic_write_count - write_start;
     diag_valid &= stepper_driver_.readDiagnostic(0x02, &diag_after);
+    uint32_t gstat;
+    if (!diag_valid || static_cast<uint8_t>(diag_after - diag_before) != diag_writes ||
+        !stepper_driver_.readDiagnostic(0x01, &gstat) || (gstat & 0x01U) != 0U)
+        return HAL_ERROR;
+
     stepper_driver_.isReady_ = 1;
     return HAL_OK;
 }
 
 uint8_t TMC2209_IsReady(void) { return stepper_driver_.isReady_;}
+
+void TMC2209_InvalidateConfig(void)
+{
+    stepper_driver_.isReady_ = 0U;
+}
+
+uint8_t TMC2209_UsesAutoTune(void)
+{
+    return STEALTHCHOP_AUTOTUNE;
+}
+
+uint8_t TMC2209_MotionConfigMatches(uint32_t gconf, uint32_t chopconf, uint32_t pwmconf)
+{
+    return stepper_driver_.motionConfigMatches(gconf, chopconf, pwmconf);
+}
 
 void TMC2209_SetTuningHoldCurrent(uint8_t tuning)
 {

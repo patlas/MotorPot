@@ -745,6 +745,13 @@ void TMC2209::write(uint8_t register_address,
   sendDatagramUnidirectional(write_datagram, WRITE_READ_REPLY_DATAGRAM_SIZE);
 }
 
+bool TMC2209::motionConfigMatches(uint32_t gconf, uint32_t chopconf, uint32_t pwmconf) const
+{
+  return gconf == global_config_.bytes &&
+         chopconf == chopper_config_.bytes &&
+         pwmconf == pwm_config_.bytes;
+}
+
 bool TMC2209::readDiagnostic(uint8_t address, uint32_t *value)
 {
   ReadRequestDatagram request = {};
